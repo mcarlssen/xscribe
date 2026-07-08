@@ -35,23 +35,31 @@ def require_ffmpeg():
         )
 
 
-def audio_duration_seconds(audio_path):
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return float(result.stdout.strip())
+def audio_duration_seconds(audio_path, retries=5, retry_delay=2.0):
+    last_error = None
+    for attempt in range(retries):
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return float(result.stdout.strip())
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            last_error = exc
+            if attempt + 1 < retries:
+                time.sleep(retry_delay)
+    raise last_error
 
 
 def format_duration(seconds):
@@ -285,13 +293,14 @@ def display_path(path, root):
 
 def process_file(audio_path, args, pipeline):
     label = display_path(audio_path, args.watch_dir)
+    print(f"[xscribe] waiting for {label} to finish writing...", flush=True)
+    wait_until_stable(audio_path)
     audio_seconds = audio_duration_seconds(audio_path)
     started_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     print(
         f"[xscribe] processing {label} | audio {format_duration(audio_seconds)} | started {started_at}",
         flush=True,
     )
-    wait_until_stable(audio_path)
     wall_started = time.perf_counter()
     words, speaker_segments, transcribe_seconds, diarize_seconds = run_transcribe_and_diarize(
         audio_path, args, pipeline
