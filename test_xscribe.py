@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 """Self-check for the merge/formatting logic. No models loaded, no audio needed. Run: python3 test_xscribe.py"""
+from pathlib import Path
+
 from xscribe import (
     assign_speaker,
+    clips_for_transcription,
     extract_words,
     format_duration,
     group_into_turns,
+    is_repetitive,
     label_speakers,
+    merge_adjacent_turns,
+    merge_speaker_segments,
+    ranges_missing_asr,
     render_markdown,
     format_timestamp,
+    speaker_for_gap,
+    turns_from_clips,
+    uncovered_intervals,
+    wav_decode_command,
     words_end_time,
 )
 
@@ -19,14 +30,33 @@ def test_assign_speaker_inside_segment():
     assert assign_speaker({"start": 2.5, "end": 3.0}, SEGMENTS) == "B"
 
 
-def test_assign_speaker_gap_falls_back_to_nearest():
+def test_assign_speaker_gap_uses_following_speaker():
     gappy = [(0.0, 1.0, "A"), (5.0, 6.0, "B")]
-    assert assign_speaker({"start": 1.2, "end": 1.4}, gappy) == "A"
+    assert assign_speaker({"start": 1.2, "end": 1.4}, gappy) == "B"
     assert assign_speaker({"start": 4.8, "end": 4.9}, gappy) == "B"
 
 
 def test_assign_speaker_no_segments():
     assert assign_speaker({"start": 0.0, "end": 1.0}, []) is None
+
+
+def test_assign_speaker_picks_max_overlap_across_three_segments():
+    segments = [(0.0, 1.0, "A"), (1.0, 2.0, "B"), (2.0, 10.0, "C")]
+    assert assign_speaker({"start": 1.8, "end": 8.0}, segments) == "C"
+
+
+def test_wav_decode_command_is_16khz_mono_pcm():
+    cmd = wav_decode_command(Path("in.m4a"), Path("out.wav"))
+    assert cmd[0] == "ffmpeg"
+    assert "in.m4a" in cmd
+    assert "out.wav" in cmd
+    ar = cmd.index("-ar")
+    ac = cmd.index("-ac")
+    assert cmd[ar + 1] == "16000"
+    assert cmd[ac + 1] == "1"
+    assert "-vn" in cmd
+    assert "pcm_s16le" in cmd
+    assert any("dynaudnorm" in part for part in cmd)
 
 
 def test_group_into_turns_collapses_same_speaker():
@@ -87,6 +117,144 @@ def test_render_markdown_contains_speaker_and_text():
     assert "# call" in markdown
     assert "**Speaker 1** [00:00:00 - 00:00:01]" in markdown
     assert "hi there" in markdown
+
+
+def test_merge_speaker_segments_joins_same_speaker_across_small_gap():
+    segments = [(0.0, 1.0, "A"), (1.2, 2.0, "A"), (2.0, 3.0, "B")]
+    assert merge_speaker_segments(segments, gap=0.5) == [(0.0, 2.0, "A"), (2.0, 3.0, "B")]
+
+
+def test_merge_speaker_segments_does_not_join_different_speakers():
+    segments = [(0.0, 1.0, "A"), (1.1, 2.0, "B")]
+    assert merge_speaker_segments(segments, gap=0.5) == segments
+
+
+def test_turns_from_clips_keep_clip_speaker_even_when_word_times_are_wrong():
+    segments = [(0.0, 2.0, "A"), (2.0, 6.0, "B")]
+
+    def transcribe_clip(start, end):
+        if start >= 2.0:
+            return [{"word": "from-b", "start": 0.1, "end": 0.4}]
+        return [{"word": "from-a", "start": 0.0, "end": 0.2}]
+
+    turns = turns_from_clips(segments, transcribe_clip)
+    assert [turn["speaker"] for turn in turns] == ["A", "B"]
+    assert turns[1]["text"] == "from-b"
+    assert turns[1]["start"] == 2.0
+    assert turns[1]["end"] == 6.0
+
+
+def test_turns_from_clips_omits_empty_transcripts():
+    segments = [(0.0, 2.0, "A"), (2.0, 6.0, "B")]
+
+    def transcribe_clip(start, end):
+        if start >= 2.0:
+            return []
+        return [{"word": "hello", "start": 0.0, "end": 0.3}]
+
+    turns = turns_from_clips(segments, transcribe_clip)
+    assert [turn["speaker"] for turn in turns] == ["A"]
+    assert turns[0]["text"] == "hello"
+
+
+def test_uncovered_intervals_finds_hole_between_turns():
+    segments = [(551.0, 555.0, "A"), (582.0, 583.0, "B")]
+    gaps = uncovered_intervals(segments, audio_end=600.0, min_gap=0.15)
+    assert (555.0, 582.0) in gaps
+
+
+def test_speaker_for_gap_prefers_the_following_speaker():
+    segments = [(551.0, 555.0, "A"), (582.0, 583.0, "B")]
+    assert speaker_for_gap(555.0, 582.0, segments) == "B"
+
+
+def test_clips_for_transcription_keeps_gap_fill_separate_from_real_turns():
+    segments = [
+        (551.0, 555.0, "A"),
+        (582.0, 583.0, "B"),
+        (590.0, 591.0, "B"),
+        (594.0, 595.0, "B"),
+        (595.0, 614.0, "A"),
+    ]
+    clips = clips_for_transcription(segments, audio_end=614.0)
+    assert (555.0, 582.0, "B") in clips
+    assert (555.0, 595.0, "B") not in clips
+
+
+def test_is_repetitive_detects_whisper_loop():
+    text = " ".join(["natural"] * 80 + ["Yeah,", "way", "easier."])
+    assert is_repetitive(text)
+
+
+def test_is_repetitive_allows_normal_speech():
+    assert not is_repetitive(
+        "No, it's easier for me to configure integration accounts as well"
+    )
+
+
+def test_extract_words_drops_repetitive_segment():
+    result = {
+        "segments": [
+            {
+                "start": 0.0,
+                "end": 30.0,
+                "text": " ".join(["natural"] * 40),
+                "words": [{"word": "natural", "start": 0.0, "end": 0.2}] * 40,
+            },
+            {
+                "start": 30.0,
+                "end": 32.0,
+                "text": "Yeah, way easier.",
+                "words": [
+                    {"word": "Yeah,", "start": 30.0, "end": 30.3},
+                    {"word": "way", "start": 30.3, "end": 30.5},
+                    {"word": "easier.", "start": 30.5, "end": 32.0},
+                ],
+            },
+        ]
+    }
+    words = extract_words(result)
+    assert [word["word"] for word in words] == ["Yeah,", "way", "easier."]
+
+
+def test_turns_from_clips_omits_repetitive_transcripts():
+    segments = [(0.0, 40.0, "B")]
+
+    def transcribe_clip(start, end):
+        return [{"word": "natural", "start": i * 0.3, "end": i * 0.3 + 0.2} for i in range(40)]
+
+    assert turns_from_clips(segments, transcribe_clip) == []
+
+
+def test_diarization_annotation_prefers_full_tracks_over_exclusive():
+    from types import SimpleNamespace
+
+    from xscribe import diarization_annotation
+
+    output = SimpleNamespace(
+        speaker_diarization="full",
+        exclusive_speaker_diarization="exclusive",
+    )
+    assert diarization_annotation(output) == "full"
+
+
+def test_ranges_missing_asr_finds_untranscribed_hole():
+    clips = [(555.0, 582.0, "B")]
+    words = [{"word": "Yes", "start": 582.0, "end": 583.0}]
+    assert ranges_missing_asr(clips, words) == [(555.0, 582.0, "B")]
+
+
+def test_merge_adjacent_turns_joins_same_speaker():
+    turns = [
+        {"speaker": "B", "start": 555.0, "end": 582.0, "text": "the paragraph"},
+        {"speaker": "B", "start": 582.0, "end": 583.0, "text": "Yes."},
+        {"speaker": "A", "start": 595.0, "end": 614.0, "text": "No, it's easier"},
+    ]
+    merged = merge_adjacent_turns(turns, gap=1.0)
+    assert len(merged) == 2
+    assert merged[0]["text"] == "the paragraph Yes."
+    assert merged[0]["end"] == 583.0
+    assert merged[1]["speaker"] == "A"
 
 
 if __name__ == "__main__":

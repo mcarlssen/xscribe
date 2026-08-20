@@ -1,28 +1,38 @@
 #!/usr/bin/env python3
 """Watch a folder (recursively) for .m4a recordings and drop a diarized transcript (.md) next to each one.
 
-Pipeline: mlx-whisper (local ASR, word timestamps) -> pyannote diarization -> merge -> markdown.
-Optional `--parallel` runs both stages concurrently (shares GPU).
-Fully local/offline after model weights are cached. Apple Silicon only (MLX).
+Pipeline: ffmpeg 16 kHz wav (dynaudnorm) -> pyannote -> full-file mlx-whisper -> assign speakers
+-> clip-fill ranges with no ASR coverage -> markdown.
+Quiet speakers are boosted before ASR. Gaps in diarization get the following speaker.
+Hallucinated loops are dropped. Fully local/offline after weights are cached. Apple Silicon only (MLX).
 """
 import argparse
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_ASR_MODEL = "mlx-community/whisper-medium-mlx"
+DEFAULT_ASR_MODEL = "mlx-community/whisper-large-v3-mlx"
 DEFAULT_DIARIZATION_MODEL = "pyannote-community/speaker-diarization-community-1"
 DEFAULT_LANGUAGE = "en"
 DIARIZATION_EMBEDDING_BATCH_SIZE = 32
 DIARIZATION_SEGMENTATION_BATCH_SIZE = 32
 COVERAGE_WARN_GAP_SECONDS = 30
 AUDIO_SUFFIX = ".m4a"
+WAV_SAMPLE_RATE = 16000
+CLIP_MERGE_GAP_SECONDS = 0.5
+MIN_CLIP_SECONDS = 0.15
+SILENCE_RMS = 0.005
+MISSING_ASR_MIN_SECONDS = 2.0
+MISSING_ASR_COVERAGE_RATIO = 0.25
+TURN_MERGE_GAP_SECONDS = 1.0
+NO_SPEECH_THRESHOLD = 0.4
 
 
 def require_ffmpeg():
@@ -115,10 +125,21 @@ def warn_coverage(audio_seconds, transcribed_seconds):
     )
 
 
+def is_repetitive(text, min_words=8, ratio=0.4):
+    """True when one token dominates — typical Whisper silence/overlap hallucination."""
+    words = [token.strip(".,!?;:\"'").lower() for token in text.split() if token.strip()]
+    if len(words) < min_words:
+        return False
+    _word, count = Counter(words).most_common(1)[0]
+    return count / len(words) >= ratio
+
+
 def extract_words(result):
     """Pull word-level timestamps; fall back to segment text when words are missing."""
     words = []
     for segment in result["segments"]:
+        if is_repetitive(segment.get("text", "")):
+            continue
         segment_words = segment.get("words") or []
         if segment_words:
             for word in segment_words:
@@ -147,42 +168,243 @@ def wait_until_stable(path, poll_seconds=2.0, stable_checks=2):
         last_size = size
 
 
-def transcribe(audio_path, model, language=None):
-    """Run local ASR with word-level timestamps. Returns list of word dicts {word,start,end}."""
+def wav_decode_command(audio_path, wav_path):
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(audio_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-af",
+        "dynaudnorm=f=150:g=15",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
+    ]
+
+
+def decode_to_wav(audio_path, wav_path):
+    """Decode to 16 kHz mono PCM so ASR and diarization share one clock."""
+    subprocess.run(wav_decode_command(audio_path, wav_path), check=True)
+
+
+def transcribe(audio, model, language=None):
+    """Run local ASR with word-level timestamps. `audio` is a path or 16 kHz float32 mono array."""
     import mlx_whisper
 
     result = mlx_whisper.transcribe(
-        str(audio_path),
+        audio,
         path_or_hf_repo=model,
         word_timestamps=True,
         language=language,
+        condition_on_previous_text=False,
+        no_speech_threshold=NO_SPEECH_THRESHOLD,
+        hallucination_silence_threshold=0.5,
     )
-    words = extract_words(result)
-    return words
+    return extract_words(result)
+
+
+def load_wav_f32(path):
+    """Load the 16 kHz mono PCM wav produced by decode_to_wav."""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != WAV_SAMPLE_RATE:
+            raise ValueError(f"{path} is not 16 kHz 16-bit mono PCM")
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    return pcm.astype(np.float32) / 32768.0
+
+
+def slice_audio(audio, start, end):
+    start_i = max(0, int(round(start * WAV_SAMPLE_RATE)))
+    end_i = min(len(audio), max(start_i + 1, int(round(end * WAV_SAMPLE_RATE))))
+    return audio[start_i:end_i]
+
+
+def merge_speaker_segments(segments, gap=CLIP_MERGE_GAP_SECONDS):
+    """Collapse consecutive same-speaker segments separated by at most `gap` seconds."""
+    if not segments:
+        return []
+    merged = [list(segments[0])]
+    for start, end, speaker in segments[1:]:
+        prev_start, prev_end, prev_speaker = merged[-1]
+        if speaker == prev_speaker and start - prev_end <= gap:
+            merged[-1][1] = max(prev_end, end)
+        else:
+            merged.append([start, end, speaker])
+    return [(start, end, speaker) for start, end, speaker in merged]
+
+
+def merge_time_ranges(ranges):
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    merged = [list(ordered[0])]
+    for start, end in ordered[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def uncovered_intervals(segments, audio_end=None, min_gap=MIN_CLIP_SECONDS):
+    """Internal holes in the union of diarization segments. Leading/trailing silence is left alone."""
+    del audio_end
+    covered = merge_time_ranges((start, end) for start, end, _speaker in segments)
+    gaps = []
+    for (_start, prev_end), (next_start, _end) in zip(covered, covered[1:]):
+        if next_start - prev_end >= min_gap:
+            gaps.append((prev_end, next_start))
+    return gaps
+
+
+def speaker_for_gap(start, end, segments):
+    """Attribute a diarization hole to the speaker who talks next, else the previous one."""
+    previous = None
+    for seg_start, seg_end, speaker in segments:
+        if seg_end <= start:
+            previous = speaker
+        elif seg_start >= end:
+            return speaker
+    return previous
+
+
+def clips_for_transcription(segments, audio_end=None):
+    """Diarization clips, plus internal holes as separate clips (not merged into real turns)."""
+    diarized = merge_speaker_segments(segments)
+    gap_clips = []
+    for gap_start, gap_end in uncovered_intervals(segments, audio_end=audio_end):
+        speaker = speaker_for_gap(gap_start, gap_end, segments)
+        if speaker is None:
+            continue
+        gap_clips.append((gap_start, gap_end, speaker))
+    clips = diarized + gap_clips
+    clips.sort(key=lambda item: (item[0], item[1]))
+    return clips
+
+
+def turns_from_clips(segments, transcribe_clip, min_seconds=MIN_CLIP_SECONDS):
+    """Build turns from per-clip transcripts. Speaker comes from the clip, not word times."""
+    turns = []
+    for start, end, speaker in segments:
+        if end - start < min_seconds:
+            continue
+        words = transcribe_clip(start, end)
+        text = " ".join(word["word"] for word in words if word.get("word", "").strip())
+        if not text or is_repetitive(text):
+            continue
+        turns.append({"speaker": speaker, "start": start, "end": end, "text": text})
+    return turns
+
+
+def word_coverage_seconds(start, end, words):
+    covered = 0.0
+    for word in words:
+        overlap = min(end, word["end"]) - max(start, word["start"])
+        if overlap > 0:
+            covered += overlap
+    return covered
+
+
+def ranges_missing_asr(
+    clips,
+    words,
+    min_seconds=MISSING_ASR_MIN_SECONDS,
+    min_ratio=MISSING_ASR_COVERAGE_RATIO,
+):
+    """Clips whose time span has little or no full-file ASR coverage."""
+    missing = []
+    for start, end, speaker in clips:
+        duration = end - start
+        if duration < min_seconds:
+            continue
+        if word_coverage_seconds(start, end, words) / duration < min_ratio:
+            missing.append((start, end, speaker))
+    return missing
+
+
+def merge_adjacent_turns(turns, gap=TURN_MERGE_GAP_SECONDS):
+    if not turns:
+        return []
+    merged = [dict(turns[0])]
+    for turn in turns[1:]:
+        prev = merged[-1]
+        if turn["speaker"] == prev["speaker"] and turn["start"] - prev["end"] <= gap:
+            prev["end"] = max(prev["end"], turn["end"])
+            prev["text"] = f"{prev['text']} {turn['text']}".strip()
+        else:
+            merged.append(dict(turn))
+    return merged
+
+
+def is_silent(clip, rms_threshold=SILENCE_RMS):
+    import numpy as np
+
+    if len(clip) == 0:
+        return True
+    return float(np.sqrt(np.mean(np.square(clip)))) < rms_threshold
+
+
+def log_diarization(segments):
+    totals = {}
+    for start, end, speaker in segments:
+        totals[speaker] = totals.get(speaker, 0.0) + (end - start)
+    if not totals:
+        print("[xscribe] diarization found no speaker segments", flush=True)
+        return
+    parts = [
+        f"{speaker} {format_duration(duration)}"
+        for speaker, duration in sorted(totals.items(), key=lambda item: item[1], reverse=True)
+    ]
+    print(
+        f"[xscribe] diarization {len(segments)} segments | " + ", ".join(parts),
+        flush=True,
+    )
 
 
 def run_transcribe_and_diarize(audio_path, args, pipeline):
     if args.parallel:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            words_future = executor.submit(timed_transcribe, audio_path, args.model, args.language)
-            diarize_future = executor.submit(
-                timed_diarize, audio_path, pipeline, args.min_speakers, args.max_speakers
-            )
-            words, transcribe_seconds = words_future.result()
-            speaker_segments, diarize_seconds = diarize_future.result()
-        return words, speaker_segments, transcribe_seconds, diarize_seconds
-
-    words, transcribe_seconds = timed_transcribe(audio_path, args.model, args.language)
+        print(
+            "[xscribe] --parallel ignored: full-file ASR runs after diarization",
+            flush=True,
+        )
     speaker_segments, diarize_seconds = timed_diarize(
         audio_path, pipeline, args.min_speakers, args.max_speakers
     )
-    return words, speaker_segments, transcribe_seconds, diarize_seconds
+    log_diarization(speaker_segments)
+    transcribe_started = time.perf_counter()
+    audio = load_wav_f32(audio_path)
+    words = transcribe(audio, args.model, args.language)
 
+    def transcribe_clip(start, end):
+        clip = slice_audio(audio, start, end)
+        if len(clip) == 0 or is_silent(clip):
+            return []
+        return transcribe(clip, args.model, args.language)
 
-def timed_transcribe(audio_path, model, language):
-    started = time.perf_counter()
-    words = transcribe(audio_path, model, language)
-    return words, time.perf_counter() - started
+    turns = group_into_turns(words, speaker_segments)
+    missing = ranges_missing_asr(clips_for_transcription(speaker_segments), words)
+    if missing:
+        print(
+            f"[xscribe] clip-filling {len(missing)} ranges with little ASR coverage "
+            f"({format_duration(sum(end - start for start, end, _speaker in missing))})",
+            flush=True,
+        )
+        turns.extend(turns_from_clips(missing, transcribe_clip))
+    turns.sort(key=lambda turn: (turn["start"], turn["end"]))
+    turns = merge_adjacent_turns(turns)
+    transcribe_seconds = time.perf_counter() - transcribe_started
+    return turns, speaker_segments, transcribe_seconds, diarize_seconds
 
 
 def timed_diarize(audio_path, pipeline, min_speakers, max_speakers):
@@ -205,6 +427,15 @@ def load_diarization_pipeline(model, hf_token):
     return pipeline
 
 
+def diarization_annotation(output):
+    """Prefer full speaker tracks over exclusive mode, which drops overlapping speech."""
+    if hasattr(output, "speaker_diarization"):
+        return output.speaker_diarization
+    if hasattr(output, "exclusive_speaker_diarization"):
+        return output.exclusive_speaker_diarization
+    return output
+
+
 def diarize(audio_path, pipeline, min_speakers=None, max_speakers=None):
     """Run speaker diarization. Returns list of (start, end, speaker_label) sorted by start."""
     kwargs = {}
@@ -214,11 +445,7 @@ def diarize(audio_path, pipeline, min_speakers=None, max_speakers=None):
         kwargs["max_speakers"] = max_speakers
 
     output = pipeline(str(audio_path), **kwargs)
-    annotation = (
-        output.exclusive_speaker_diarization
-        if hasattr(output, "speaker_diarization")
-        else output
-    )
+    annotation = diarization_annotation(output)
     segments = [
         (turn.start, turn.end, speaker) for turn, _, speaker in annotation.itertracks(yield_label=True)
     ]
@@ -227,20 +454,21 @@ def diarize(audio_path, pipeline, min_speakers=None, max_speakers=None):
 
 
 def assign_speaker(word, speaker_segments):
-    """Pick the speaker segment whose span best covers a word's midpoint; fall back to nearest."""
+    """Assign by max time overlap; holes go to the speaker who talks next."""
     if not speaker_segments:
         return None
-    midpoint = (word["start"] + word["end"]) / 2
-    best_segment = None
-    best_distance = None
+    word_start = word["start"]
+    word_end = word["end"]
+    best_speaker = None
+    best_overlap = 0.0
     for start, end, speaker in speaker_segments:
-        if start <= midpoint <= end:
-            return speaker
-        distance = start - midpoint if midpoint < start else midpoint - end
-        if best_distance is None or distance < best_distance:
-            best_distance = distance
-            best_segment = speaker
-    return best_segment
+        overlap = min(end, word_end) - max(start, word_start)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_speaker = speaker
+    if best_speaker is not None:
+        return best_speaker
+    return speaker_for_gap(word_start, word_end, speaker_segments)
 
 
 def group_into_turns(words, speaker_segments):
@@ -295,20 +523,31 @@ def process_file(audio_path, args, pipeline):
     label = display_path(audio_path, args.watch_dir)
     print(f"[xscribe] waiting for {label} to finish writing...", flush=True)
     wait_until_stable(audio_path)
-    audio_seconds = audio_duration_seconds(audio_path)
+    fd, wav_name = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    wav_path = Path(wav_name)
+    try:
+        decode_to_wav(audio_path, wav_path)
+        _process_decoded(audio_path, wav_path, label, args, pipeline)
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+
+def _process_decoded(audio_path, wav_path, label, args, pipeline):
+    audio_seconds = audio_duration_seconds(wav_path)
     started_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     print(
         f"[xscribe] processing {label} | audio {format_duration(audio_seconds)} | started {started_at}",
         flush=True,
     )
     wall_started = time.perf_counter()
-    words, speaker_segments, transcribe_seconds, diarize_seconds = run_transcribe_and_diarize(
-        audio_path, args, pipeline
+    turns, _, transcribe_seconds, diarize_seconds = run_transcribe_and_diarize(
+        wav_path, args, pipeline
     )
     wall_seconds = time.perf_counter() - wall_started
-    transcribed_seconds = words_end_time(words)
+    transcribed_seconds = words_end_time(turns)
     warn_coverage(audio_seconds, transcribed_seconds)
-    turns = label_speakers(group_into_turns(words, speaker_segments))
+    turns = label_speakers(turns)
     markdown = render_markdown(turns, audio_path.stem)
     output_path = audio_path.with_suffix(".md")
     output_path.write_text(markdown)
@@ -319,7 +558,7 @@ def process_file(audio_path, args, pipeline):
         wall_seconds=wall_seconds,
         transcribe_seconds=transcribe_seconds,
         diarize_seconds=diarize_seconds,
-        parallel=args.parallel,
+        parallel=False,
     )
 
 
@@ -380,7 +619,7 @@ def parse_args(argv):
     parser.add_argument(
         "--parallel",
         action="store_true",
-        help="Run transcribe and diarize concurrently (faster; both use GPU)",
+        help="Ignored; speaker clips are transcribed after diarization",
     )
     parser.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"))
     args = parser.parse_args(argv)
