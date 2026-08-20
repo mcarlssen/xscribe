@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Watch a folder (recursively) for .m4a recordings and drop a diarized transcript (.md) next to each one.
 
-Pipeline: every audio stream in the file is decoded to its own 16 kHz wav (dynaudnorm); each
-stream runs pyannote -> full-file mlx-whisper -> assign speakers -> clip-fill ranges with no ASR
-coverage. Turns from all streams are merged by time, and speakers that are just a cross-stream
-echo of another stream's speaker (e.g. the mic bleed inside a call-mix stream) are dropped.
-Quiet speakers are boosted before ASR. Words in diarization holes go to the nearest speaker.
-Hallucinated loops and filler ("Thank you." on silence) are dropped. Fully local/offline after
-weights are cached. Apple Silicon only (MLX).
+Pipeline: every audio stream in the file is decoded to its own 16 kHz wav; each stream runs
+pyannote -> full-file mlx-whisper -> assign speakers -> clip-fill diarized ranges with no ASR
+coverage. Turns from all streams are merged by time. Recorders that capture each side of a call
+as its own stream get one clean transcript per side. Audio is decoded at native levels (no
+loudness normalization: boosting long silences makes both pyannote and Whisper hallucinate);
+quiet clips are boosted individually before clip ASR instead. Diarization holes are only
+clip-filled on single-stream files — on multi-stream files a hole in one stream is just the
+other person talking. Words in diarization holes go to the nearest speaker. Hallucinated loops
+and filler ("Thank you." on silence) are dropped. Fully local/offline after weights are cached.
+Apple Silicon only (MLX).
 """
 import argparse
 import os
@@ -36,9 +39,9 @@ MISSING_ASR_MIN_SECONDS = 2.0
 MISSING_ASR_COVERAGE_RATIO = 0.25
 TURN_MERGE_GAP_SECONDS = 1.0
 NO_SPEECH_THRESHOLD = 0.4
-CROSS_STREAM_ECHO_OVERLAP_RATIO = 0.6
 CLIP_TARGET_RMS = 0.03
 CLIP_MAX_GAIN = 8.0
+CLIP_WORD_GAP_SECONDS = 1.0
 
 # Whisper's stock hallucinations on silence/noise. A clip-fill turn made only of these is noise.
 HALLUCINATION_PHRASES = {
@@ -234,14 +237,15 @@ def wav_decode_command(audio_path, wav_path, stream_index=None):
     ]
     if stream_index is not None:
         command += ["-map", f"0:a:{stream_index}"]
+    # No loudness normalization here: dynaudnorm boosts long silences into audible noise,
+    # which makes pyannote emit phantom segments and Whisper hallucinate filler over them.
+    # Quiet clips are boosted individually (normalize_clip) right before clip ASR instead.
     return command + [
         "-vn",
         "-ac",
         "1",
         "-ar",
         "16000",
-        "-af",
-        "dynaudnorm=f=150:g=15",
         "-c:a",
         "pcm_s16le",
         str(wav_path),
@@ -356,15 +360,20 @@ def nearest_speaker(start, end, segments):
     return best_speaker
 
 
-def clips_for_transcription(segments, audio_end=None):
-    """Diarization clips, plus internal holes as separate clips (not merged into real turns)."""
+def clips_for_transcription(segments, audio_end=None, fill_gaps=True):
+    """Diarization clips, plus internal holes as separate clips (not merged into real turns).
+
+    fill_gaps=False for multi-stream files: a diarization hole in one stream is just the
+    other person talking on their own stream, not missed speech — transcribing it boosts
+    near-silence and hallucinates filler attributed to the wrong speaker."""
     diarized = merge_speaker_segments(segments)
     gap_clips = []
-    for gap_start, gap_end in uncovered_intervals(segments, audio_end=audio_end):
-        speaker = speaker_for_gap(gap_start, gap_end, segments)
-        if speaker is None:
-            continue
-        gap_clips.append((gap_start, gap_end, speaker))
+    if fill_gaps:
+        for gap_start, gap_end in uncovered_intervals(segments, audio_end=audio_end):
+            speaker = speaker_for_gap(gap_start, gap_end, segments)
+            if speaker is None:
+                continue
+            gap_clips.append((gap_start, gap_end, speaker))
     clips = diarized + gap_clips
     clips.sort(key=lambda item: (item[0], item[1]))
     return clips
@@ -378,17 +387,40 @@ def is_hallucinated_filler(text):
     return bool(phrases) and all(phrase in HALLUCINATION_PHRASES for phrase in phrases)
 
 
+def split_words_at_pauses(words, gap=CLIP_WORD_GAP_SECONDS):
+    """Split a word list into runs separated by pauses longer than `gap`."""
+    runs = []
+    for word in words:
+        if runs and word["start"] - runs[-1][-1]["end"] <= gap:
+            runs[-1].append(word)
+        else:
+            runs.append([word])
+    return runs
+
+
 def turns_from_clips(segments, transcribe_clip, min_seconds=MIN_CLIP_SECONDS):
-    """Build turns from per-clip transcripts. Speaker comes from the clip, not word times."""
+    """Build turns from per-clip transcripts. Speaker comes from the clip; timestamps come from
+    the words (offset to file time), split at pauses — otherwise sparse speech in a long clip
+    becomes one turn falsely spanning the whole clip."""
     turns = []
     for start, end, speaker in segments:
         if end - start < min_seconds:
             continue
-        words = transcribe_clip(start, end)
-        text = " ".join(word["word"] for word in words if word.get("word", "").strip())
-        if not text or is_repetitive(text) or is_hallucinated_filler(text):
-            continue
-        turns.append({"speaker": speaker, "start": start, "end": end, "text": text})
+        words = [word for word in transcribe_clip(start, end) if word.get("word", "").strip()]
+        for run in split_words_at_pauses(words):
+            text = " ".join(word["word"] for word in run)
+            if not text or is_repetitive(text) or is_hallucinated_filler(text):
+                continue
+            run_start = min(start + word["start"] for word in run)
+            run_end = max(start + word["end"] for word in run)
+            turns.append(
+                {
+                    "speaker": speaker,
+                    "start": min(max(start, run_start), end),
+                    "end": min(max(run_start, run_end), end + CLIP_WORD_GAP_SECONDS),
+                    "text": text,
+                }
+            )
     return turns
 
 
@@ -472,7 +504,7 @@ def log_diarization(segments):
     )
 
 
-def run_transcribe_and_diarize(audio_path, args, pipeline):
+def run_transcribe_and_diarize(audio_path, args, pipeline, fill_gaps=True):
     if args.parallel:
         print(
             "[xscribe] --parallel ignored: full-file ASR runs after diarization",
@@ -493,7 +525,9 @@ def run_transcribe_and_diarize(audio_path, args, pipeline):
         return transcribe(normalize_clip(clip), args.model, args.language)
 
     turns = group_into_turns(words, speaker_segments)
-    missing = ranges_missing_asr(clips_for_transcription(speaker_segments), words)
+    missing = ranges_missing_asr(
+        clips_for_transcription(speaker_segments, fill_gaps=fill_gaps), words
+    )
     if missing:
         print(
             f"[xscribe] clip-filling {len(missing)} ranges with little ASR coverage "
@@ -591,51 +625,6 @@ def prefix_stream_speakers(turns, stream_index):
     return turns
 
 
-def speaker_stream(speaker):
-    return speaker.split(":", 1)[0]
-
-
-def speaker_time_ranges(turns):
-    by_speaker = {}
-    for turn in turns:
-        by_speaker.setdefault(turn["speaker"], []).append((turn["start"], turn["end"]))
-    return {speaker: merge_time_ranges(ranges) for speaker, ranges in by_speaker.items()}
-
-
-def ranges_overlap_seconds(ranges_a, ranges_b):
-    total = 0.0
-    for start_a, end_a in ranges_a:
-        for start_b, end_b in ranges_b:
-            overlap = min(end_a, end_b) - max(start_a, start_b)
-            if overlap > 0:
-                total += overlap
-    return total
-
-
-def drop_cross_stream_echoes(turns, ratio=CROSS_STREAM_ECHO_OVERLAP_RATIO):
-    """A speaker whose talk time mostly coincides with a speaker on ANOTHER stream is the same
-    person heard twice (mic bleed inside a call-mix stream, or remote audio leaking into the
-    mic). Keep the copy with more transcribed time — that's the dedicated, cleaner capture."""
-    ranges = speaker_time_ranges(turns)
-    totals = {
-        speaker: sum(end - start for start, end in speaker_ranges)
-        for speaker, speaker_ranges in ranges.items()
-    }
-    dropped = set()
-    speakers = sorted(ranges, key=lambda speaker: totals[speaker], reverse=True)
-    for index, keeper in enumerate(speakers):
-        if keeper in dropped:
-            continue
-        for candidate in speakers[index + 1 :]:
-            if candidate in dropped or speaker_stream(candidate) == speaker_stream(keeper):
-                continue
-            overlap = ranges_overlap_seconds(ranges[keeper], ranges[candidate])
-            if totals[candidate] > 0 and overlap / totals[candidate] >= ratio:
-                dropped.add(candidate)
-    kept = [turn for turn in turns if turn["speaker"] not in dropped]
-    return kept, dropped
-
-
 def label_speakers(turns):
     """Rename raw diarization labels (SPEAKER_00, ...) to Speaker 1, 2, ... by first appearance."""
     order = []
@@ -707,19 +696,12 @@ def _process_decoded(audio_path, wav_paths, label, args, pipeline):
         if len(wav_paths) > 1:
             print(f"[xscribe] stream {stream_index + 1}/{len(wav_paths)}...", flush=True)
         stream_turns, _, stream_transcribe, stream_diarize = run_transcribe_and_diarize(
-            wav_path, args, pipeline
+            wav_path, args, pipeline, fill_gaps=len(wav_paths) == 1
         )
         transcribe_seconds += stream_transcribe
         diarize_seconds += stream_diarize
         turns.extend(prefix_stream_speakers(stream_turns, stream_index))
     if len(wav_paths) > 1:
-        turns, dropped = drop_cross_stream_echoes(turns)
-        if dropped:
-            print(
-                f"[xscribe] dropped {len(dropped)} cross-stream echo speaker(s): "
-                + ", ".join(sorted(dropped)),
-                flush=True,
-            )
         turns.sort(key=lambda turn: (turn["start"], turn["end"]))
         turns = merge_adjacent_turns(turns)
     wall_seconds = time.perf_counter() - wall_started

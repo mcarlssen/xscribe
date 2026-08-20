@@ -5,7 +5,6 @@ from pathlib import Path
 from xscribe import (
     assign_speaker,
     clips_for_transcription,
-    drop_cross_stream_echoes,
     extract_words,
     format_duration,
     group_into_turns,
@@ -21,6 +20,7 @@ from xscribe import (
     render_markdown,
     format_timestamp,
     speaker_for_gap,
+    split_words_at_pauses,
     turns_from_clips,
     uncovered_intervals,
     wav_decode_command,
@@ -69,7 +69,9 @@ def test_wav_decode_command_is_16khz_mono_pcm():
     assert cmd[ac + 1] == "1"
     assert "-vn" in cmd
     assert "pcm_s16le" in cmd
-    assert any("dynaudnorm" in part for part in cmd)
+    # No loudness normalization at decode: boosting long silences makes pyannote and
+    # Whisper hallucinate. Quiet clips are boosted individually by normalize_clip.
+    assert not any("dynaudnorm" in part for part in cmd)
 
 
 def test_group_into_turns_collapses_same_speaker():
@@ -142,7 +144,7 @@ def test_merge_speaker_segments_does_not_join_different_speakers():
     assert merge_speaker_segments(segments, gap=0.5) == segments
 
 
-def test_turns_from_clips_keep_clip_speaker_even_when_word_times_are_wrong():
+def test_turns_from_clips_uses_clip_speaker_and_word_times():
     segments = [(0.0, 2.0, "A"), (2.0, 6.0, "B")]
 
     def transcribe_clip(start, end):
@@ -153,8 +155,40 @@ def test_turns_from_clips_keep_clip_speaker_even_when_word_times_are_wrong():
     turns = turns_from_clips(segments, transcribe_clip)
     assert [turn["speaker"] for turn in turns] == ["A", "B"]
     assert turns[1]["text"] == "from-b"
-    assert turns[1]["start"] == 2.0
-    assert turns[1]["end"] == 6.0
+    # Word times are clip-relative; the turn is stamped at clip start + word time,
+    # not stretched over the whole clip.
+    assert turns[1]["start"] == 2.1
+    assert turns[1]["end"] == 2.4
+
+
+def test_turns_from_clips_splits_sparse_speech_at_pauses():
+    # A 4-minute clip with two mm-hmms far apart must NOT become one turn spanning
+    # the whole clip — that produced minute-long backchannel walls in transcripts.
+    segments = [(100.0, 340.0, "A")]
+
+    def transcribe_clip(start, end):
+        return [
+            {"word": "Mm-hmm.", "start": 5.0, "end": 5.4},
+            {"word": "Mm-hmm.", "start": 180.0, "end": 180.4},
+        ]
+
+    turns = turns_from_clips(segments, transcribe_clip)
+    assert len(turns) == 2
+    assert turns[0]["start"] == 105.0
+    assert turns[0]["end"] == 105.4
+    assert turns[1]["start"] == 280.0
+    assert turns[1]["end"] == 280.4
+
+
+def test_split_words_at_pauses():
+    words = [
+        {"word": "a", "start": 0.0, "end": 0.2},
+        {"word": "b", "start": 0.5, "end": 0.7},
+        {"word": "c", "start": 5.0, "end": 5.2},
+    ]
+    runs = split_words_at_pauses(words, gap=1.0)
+    assert [[w["word"] for w in run] for run in runs] == [["a", "b"], ["c"]]
+    assert split_words_at_pauses([]) == []
 
 
 def test_turns_from_clips_omits_empty_transcripts():
@@ -311,41 +345,12 @@ def test_prefix_stream_speakers_namespaces_labels():
     assert prefix_stream_speakers(turns, 1)[0]["speaker"] == "s1:SPEAKER_00"
 
 
-def test_drop_cross_stream_echoes_removes_mic_bleed():
-    # Stream 0 is a call mix: loud remote speaker + a faint copy of the local mic.
-    # Stream 1 is the dedicated local mic. The faint copy overlaps the mic speaker in
-    # time, so it gets dropped; the two real speakers survive.
-    turns = [
-        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "remote talking"},
-        {"speaker": "s0:SPEAKER_01", "start": 61.0, "end": 64.0, "text": "thank you"},
-        {"speaker": "s0:SPEAKER_01", "start": 90.0, "end": 92.0, "text": "okay"},
-        {"speaker": "s1:SPEAKER_00", "start": 60.5, "end": 75.0, "text": "local answering"},
-        {"speaker": "s1:SPEAKER_00", "start": 89.0, "end": 95.0, "text": "local again"},
-    ]
-    kept, dropped = drop_cross_stream_echoes(turns)
-    assert dropped == {"s0:SPEAKER_01"}
-    kept_speakers = {turn["speaker"] for turn in kept}
-    assert kept_speakers == {"s0:SPEAKER_00", "s1:SPEAKER_00"}
-
-
-def test_drop_cross_stream_echoes_keeps_distinct_speakers():
-    turns = [
-        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "remote"},
-        {"speaker": "s1:SPEAKER_00", "start": 70.0, "end": 120.0, "text": "local"},
-    ]
-    kept, dropped = drop_cross_stream_echoes(turns)
-    assert dropped == set()
-    assert len(kept) == 2
-
-
-def test_drop_cross_stream_echoes_ignores_same_stream_overlap():
-    turns = [
-        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "one"},
-        {"speaker": "s0:SPEAKER_01", "start": 10.0, "end": 20.0, "text": "interjecting"},
-    ]
-    kept, dropped = drop_cross_stream_echoes(turns)
-    assert dropped == set()
-    assert len(kept) == 2
+def test_clips_for_transcription_skips_gap_fill_when_disabled():
+    # Multi-stream files: a hole in one stream is the other person talking on their
+    # own stream. Filling it transcribes boosted near-silence into hallucinated filler.
+    segments = [(551.0, 555.0, "A"), (582.0, 583.0, "B")]
+    clips = clips_for_transcription(segments, audio_end=614.0, fill_gaps=False)
+    assert clips == [(551.0, 555.0, "A"), (582.0, 583.0, "B")]
 
 
 def test_normalize_clip_boosts_quiet_audio():

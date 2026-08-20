@@ -93,9 +93,10 @@ Some call recorders (Blackbox and friends) write **two audio streams** into one 
 mix (or remote audio) and your microphone. ffmpeg's default stream selection keeps only one of
 them, which silently drops one side of the conversation. xscribe probes the container with
 ffprobe and runs the full diarize + transcribe pipeline **once per audio stream**, then merges
-the turns by time. A "speaker" that is really just a faint echo of another stream's speaker
-(your voice bleeding into the call mix) is detected by time overlap and dropped, keeping the
-clean dedicated capture.
+the turns by time. On multi-stream files, diarization holes are *not* clip-filled — a hole in
+one stream is just the other person talking on their own stream, and transcribing that
+near-silence produces hallucinated filler. Audio is decoded at native levels (no loudness
+normalization) for the same reason; quiet clips are boosted individually right before clip ASR.
 
 ### Re-processing
 
