@@ -87,6 +87,16 @@ Sounds good — I have updates on the integration.
 - Timestamps are `HH:MM:SS` spans per speaker turn.
 - Turns are built by aligning word-level transcription with diarization segments.
 
+### Multi-stream recordings
+
+Some call recorders (Blackbox and friends) write **two audio streams** into one `.m4a`: the call
+mix (or remote audio) and your microphone. ffmpeg's default stream selection keeps only one of
+them, which silently drops one side of the conversation. xscribe probes the container with
+ffprobe and runs the full diarize + transcribe pipeline **once per audio stream**, then merges
+the turns by time. A "speaker" that is really just a faint echo of another stream's speaker
+(your voice bleeding into the call mix) is detected by time overlap and dropped, keeping the
+clean dedicated capture.
+
 ### Re-processing
 
 A file is skipped when a sibling `.md` exists and is **newer than** the `.m4a`. To force a re-run,

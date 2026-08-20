@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Watch a folder (recursively) for .m4a recordings and drop a diarized transcript (.md) next to each one.
 
-Pipeline: ffmpeg 16 kHz wav (dynaudnorm) -> pyannote -> full-file mlx-whisper -> assign speakers
--> clip-fill ranges with no ASR coverage -> markdown.
-Quiet speakers are boosted before ASR. Gaps in diarization get the following speaker.
-Hallucinated loops are dropped. Fully local/offline after weights are cached. Apple Silicon only (MLX).
+Pipeline: every audio stream in the file is decoded to its own 16 kHz wav (dynaudnorm); each
+stream runs pyannote -> full-file mlx-whisper -> assign speakers -> clip-fill ranges with no ASR
+coverage. Turns from all streams are merged by time, and speakers that are just a cross-stream
+echo of another stream's speaker (e.g. the mic bleed inside a call-mix stream) are dropped.
+Quiet speakers are boosted before ASR. Words in diarization holes go to the nearest speaker.
+Hallucinated loops and filler ("Thank you." on silence) are dropped. Fully local/offline after
+weights are cached. Apple Silicon only (MLX).
 """
 import argparse
 import os
@@ -33,6 +36,24 @@ MISSING_ASR_MIN_SECONDS = 2.0
 MISSING_ASR_COVERAGE_RATIO = 0.25
 TURN_MERGE_GAP_SECONDS = 1.0
 NO_SPEECH_THRESHOLD = 0.4
+CROSS_STREAM_ECHO_OVERLAP_RATIO = 0.6
+CLIP_TARGET_RMS = 0.03
+CLIP_MAX_GAIN = 8.0
+
+# Whisper's stock hallucinations on silence/noise. A clip-fill turn made only of these is noise.
+HALLUCINATION_PHRASES = {
+    "thank you",
+    "thanks",
+    "thank you very much",
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much for watching",
+    "please subscribe",
+    "subscribe",
+    "bye",
+    "bye-bye",
+    "you",
+}
 
 
 def require_ffmpeg():
@@ -168,8 +189,41 @@ def wait_until_stable(path, poll_seconds=2.0, stable_checks=2):
         last_size = size
 
 
-def wav_decode_command(audio_path, wav_path):
-    return [
+def parse_stream_indexes(ffprobe_output):
+    indexes = []
+    for line in ffprobe_output.splitlines():
+        token = line.strip().rstrip(",")
+        if token:
+            indexes.append(int(token))
+    return indexes
+
+
+def count_audio_streams(audio_path):
+    """Number of audio streams in the container. Recorders that capture the call mix and the
+    microphone as separate streams (not channels) need every stream transcribed, or one side
+    of the conversation is silently dropped by ffmpeg's default stream selection."""
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            str(audio_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return max(1, len(parse_stream_indexes(result.stdout)))
+
+
+def wav_decode_command(audio_path, wav_path, stream_index=None):
+    command = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
@@ -177,6 +231,10 @@ def wav_decode_command(audio_path, wav_path):
         "-y",
         "-i",
         str(audio_path),
+    ]
+    if stream_index is not None:
+        command += ["-map", f"0:a:{stream_index}"]
+    return command + [
         "-vn",
         "-ac",
         "1",
@@ -190,9 +248,9 @@ def wav_decode_command(audio_path, wav_path):
     ]
 
 
-def decode_to_wav(audio_path, wav_path):
+def decode_to_wav(audio_path, wav_path, stream_index=None):
     """Decode to 16 kHz mono PCM so ASR and diarization share one clock."""
-    subprocess.run(wav_decode_command(audio_path, wav_path), check=True)
+    subprocess.run(wav_decode_command(audio_path, wav_path, stream_index), check=True)
 
 
 def transcribe(audio, model, language=None):
@@ -279,6 +337,25 @@ def speaker_for_gap(start, end, segments):
     return previous
 
 
+def nearest_speaker(start, end, segments):
+    """Speaker of the segment closest in time. Words that fall in a diarization hole belong to
+    whoever spoke closest to them, not automatically to the next speaker — the old next-speaker
+    rule dragged the tail of one speaker's sentence onto the other speaker."""
+    best_speaker = None
+    best_distance = None
+    for seg_start, seg_end, speaker in segments:
+        if seg_end <= start:
+            distance = start - seg_end
+        elif seg_start >= end:
+            distance = seg_start - end
+        else:
+            distance = 0.0
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_speaker = speaker
+    return best_speaker
+
+
 def clips_for_transcription(segments, audio_end=None):
     """Diarization clips, plus internal holes as separate clips (not merged into real turns)."""
     diarized = merge_speaker_segments(segments)
@@ -293,6 +370,14 @@ def clips_for_transcription(segments, audio_end=None):
     return clips
 
 
+def is_hallucinated_filler(text):
+    """True when the text is nothing but Whisper's stock silence hallucinations."""
+    import re
+
+    phrases = [phrase.strip().lower() for phrase in re.split(r"[.!?,;:]+", text) if phrase.strip()]
+    return bool(phrases) and all(phrase in HALLUCINATION_PHRASES for phrase in phrases)
+
+
 def turns_from_clips(segments, transcribe_clip, min_seconds=MIN_CLIP_SECONDS):
     """Build turns from per-clip transcripts. Speaker comes from the clip, not word times."""
     turns = []
@@ -301,7 +386,7 @@ def turns_from_clips(segments, transcribe_clip, min_seconds=MIN_CLIP_SECONDS):
             continue
         words = transcribe_clip(start, end)
         text = " ".join(word["word"] for word in words if word.get("word", "").strip())
-        if not text or is_repetitive(text):
+        if not text or is_repetitive(text) or is_hallucinated_filler(text):
             continue
         turns.append({"speaker": speaker, "start": start, "end": end, "text": text})
     return turns
@@ -355,6 +440,21 @@ def is_silent(clip, rms_threshold=SILENCE_RMS):
     return float(np.sqrt(np.mean(np.square(clip)))) < rms_threshold
 
 
+def normalize_clip(clip, target_rms=CLIP_TARGET_RMS, max_gain=CLIP_MAX_GAIN):
+    """Boost quiet clips toward a usable level before ASR; never attenuate."""
+    import numpy as np
+
+    if len(clip) == 0:
+        return clip
+    rms = float(np.sqrt(np.mean(np.square(clip))))
+    if rms <= 0:
+        return clip
+    gain = min(max_gain, target_rms / rms)
+    if gain <= 1.0:
+        return clip
+    return np.clip(clip * gain, -1.0, 1.0)
+
+
 def log_diarization(segments):
     totals = {}
     for start, end, speaker in segments:
@@ -390,7 +490,7 @@ def run_transcribe_and_diarize(audio_path, args, pipeline):
         clip = slice_audio(audio, start, end)
         if len(clip) == 0 or is_silent(clip):
             return []
-        return transcribe(clip, args.model, args.language)
+        return transcribe(normalize_clip(clip), args.model, args.language)
 
     turns = group_into_turns(words, speaker_segments)
     missing = ranges_missing_asr(clips_for_transcription(speaker_segments), words)
@@ -468,7 +568,7 @@ def assign_speaker(word, speaker_segments):
             best_speaker = speaker
     if best_speaker is not None:
         return best_speaker
-    return speaker_for_gap(word_start, word_end, speaker_segments)
+    return nearest_speaker(word_start, word_end, speaker_segments)
 
 
 def group_into_turns(words, speaker_segments):
@@ -482,6 +582,58 @@ def group_into_turns(words, speaker_segments):
         else:
             turns.append({"speaker": speaker, "start": word["start"], "end": word["end"], "text": word["word"]})
     return turns
+
+
+def prefix_stream_speakers(turns, stream_index):
+    """Namespace diarization labels per stream so SPEAKER_00 from two streams never collides."""
+    for turn in turns:
+        turn["speaker"] = f"s{stream_index}:{turn['speaker']}"
+    return turns
+
+
+def speaker_stream(speaker):
+    return speaker.split(":", 1)[0]
+
+
+def speaker_time_ranges(turns):
+    by_speaker = {}
+    for turn in turns:
+        by_speaker.setdefault(turn["speaker"], []).append((turn["start"], turn["end"]))
+    return {speaker: merge_time_ranges(ranges) for speaker, ranges in by_speaker.items()}
+
+
+def ranges_overlap_seconds(ranges_a, ranges_b):
+    total = 0.0
+    for start_a, end_a in ranges_a:
+        for start_b, end_b in ranges_b:
+            overlap = min(end_a, end_b) - max(start_a, start_b)
+            if overlap > 0:
+                total += overlap
+    return total
+
+
+def drop_cross_stream_echoes(turns, ratio=CROSS_STREAM_ECHO_OVERLAP_RATIO):
+    """A speaker whose talk time mostly coincides with a speaker on ANOTHER stream is the same
+    person heard twice (mic bleed inside a call-mix stream, or remote audio leaking into the
+    mic). Keep the copy with more transcribed time — that's the dedicated, cleaner capture."""
+    ranges = speaker_time_ranges(turns)
+    totals = {
+        speaker: sum(end - start for start, end in speaker_ranges)
+        for speaker, speaker_ranges in ranges.items()
+    }
+    dropped = set()
+    speakers = sorted(ranges, key=lambda speaker: totals[speaker], reverse=True)
+    for index, keeper in enumerate(speakers):
+        if keeper in dropped:
+            continue
+        for candidate in speakers[index + 1 :]:
+            if candidate in dropped or speaker_stream(candidate) == speaker_stream(keeper):
+                continue
+            overlap = ranges_overlap_seconds(ranges[keeper], ranges[candidate])
+            if totals[candidate] > 0 and overlap / totals[candidate] >= ratio:
+                dropped.add(candidate)
+    kept = [turn for turn in turns if turn["speaker"] not in dropped]
+    return kept, dropped
 
 
 def label_speakers(turns):
@@ -523,27 +675,53 @@ def process_file(audio_path, args, pipeline):
     label = display_path(audio_path, args.watch_dir)
     print(f"[xscribe] waiting for {label} to finish writing...", flush=True)
     wait_until_stable(audio_path)
-    fd, wav_name = tempfile.mkstemp(suffix=".wav")
-    os.close(fd)
-    wav_path = Path(wav_name)
+    stream_count = count_audio_streams(audio_path)
+    wav_paths = []
     try:
-        decode_to_wav(audio_path, wav_path)
-        _process_decoded(audio_path, wav_path, label, args, pipeline)
+        for stream_index in range(stream_count):
+            fd, wav_name = tempfile.mkstemp(suffix=f".s{stream_index}.wav")
+            os.close(fd)
+            wav_path = Path(wav_name)
+            wav_paths.append(wav_path)
+            decode_to_wav(audio_path, wav_path, stream_index)
+        _process_decoded(audio_path, wav_paths, label, args, pipeline)
     finally:
-        wav_path.unlink(missing_ok=True)
+        for wav_path in wav_paths:
+            wav_path.unlink(missing_ok=True)
 
 
-def _process_decoded(audio_path, wav_path, label, args, pipeline):
-    audio_seconds = audio_duration_seconds(wav_path)
+def _process_decoded(audio_path, wav_paths, label, args, pipeline):
+    audio_seconds = max(audio_duration_seconds(wav_path) for wav_path in wav_paths)
     started_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    streams_note = f" | {len(wav_paths)} audio streams" if len(wav_paths) > 1 else ""
     print(
-        f"[xscribe] processing {label} | audio {format_duration(audio_seconds)} | started {started_at}",
+        f"[xscribe] processing {label} | audio {format_duration(audio_seconds)}"
+        f"{streams_note} | started {started_at}",
         flush=True,
     )
     wall_started = time.perf_counter()
-    turns, _, transcribe_seconds, diarize_seconds = run_transcribe_and_diarize(
-        wav_path, args, pipeline
-    )
+    turns = []
+    transcribe_seconds = 0.0
+    diarize_seconds = 0.0
+    for stream_index, wav_path in enumerate(wav_paths):
+        if len(wav_paths) > 1:
+            print(f"[xscribe] stream {stream_index + 1}/{len(wav_paths)}...", flush=True)
+        stream_turns, _, stream_transcribe, stream_diarize = run_transcribe_and_diarize(
+            wav_path, args, pipeline
+        )
+        transcribe_seconds += stream_transcribe
+        diarize_seconds += stream_diarize
+        turns.extend(prefix_stream_speakers(stream_turns, stream_index))
+    if len(wav_paths) > 1:
+        turns, dropped = drop_cross_stream_echoes(turns)
+        if dropped:
+            print(
+                f"[xscribe] dropped {len(dropped)} cross-stream echo speaker(s): "
+                + ", ".join(sorted(dropped)),
+                flush=True,
+            )
+        turns.sort(key=lambda turn: (turn["start"], turn["end"]))
+        turns = merge_adjacent_turns(turns)
     wall_seconds = time.perf_counter() - wall_started
     transcribed_seconds = words_end_time(turns)
     warn_coverage(audio_seconds, transcribed_seconds)

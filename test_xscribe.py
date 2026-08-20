@@ -5,13 +5,18 @@ from pathlib import Path
 from xscribe import (
     assign_speaker,
     clips_for_transcription,
+    drop_cross_stream_echoes,
     extract_words,
     format_duration,
     group_into_turns,
+    is_hallucinated_filler,
     is_repetitive,
     label_speakers,
     merge_adjacent_turns,
     merge_speaker_segments,
+    nearest_speaker,
+    parse_stream_indexes,
+    prefix_stream_speakers,
     ranges_missing_asr,
     render_markdown,
     format_timestamp,
@@ -30,10 +35,18 @@ def test_assign_speaker_inside_segment():
     assert assign_speaker({"start": 2.5, "end": 3.0}, SEGMENTS) == "B"
 
 
-def test_assign_speaker_gap_uses_following_speaker():
+def test_assign_speaker_gap_uses_nearest_speaker():
     gappy = [(0.0, 1.0, "A"), (5.0, 6.0, "B")]
-    assert assign_speaker({"start": 1.2, "end": 1.4}, gappy) == "B"
+    assert assign_speaker({"start": 1.2, "end": 1.4}, gappy) == "A"
     assert assign_speaker({"start": 4.8, "end": 4.9}, gappy) == "B"
+
+
+def test_nearest_speaker_prefers_closest_segment():
+    segments = [(0.0, 1.0, "A"), (5.0, 6.0, "B")]
+    assert nearest_speaker(1.1, 1.3, segments) == "A"
+    assert nearest_speaker(4.9, 5.0, segments) == "B"
+    assert nearest_speaker(0.5, 0.7, segments) == "A"
+    assert nearest_speaker(0.0, 1.0, []) is None
 
 
 def test_assign_speaker_no_segments():
@@ -255,6 +268,97 @@ def test_merge_adjacent_turns_joins_same_speaker():
     assert merged[0]["text"] == "the paragraph Yes."
     assert merged[0]["end"] == 583.0
     assert merged[1]["speaker"] == "A"
+
+
+def test_parse_stream_indexes():
+    assert parse_stream_indexes("0\n1\n") == [0, 1]
+    assert parse_stream_indexes("0,\n1,\n") == [0, 1]
+    assert parse_stream_indexes("") == []
+
+
+def test_wav_decode_command_maps_requested_stream():
+    cmd = wav_decode_command(Path("in.m4a"), Path("out.wav"), stream_index=1)
+    assert "-map" in cmd
+    assert cmd[cmd.index("-map") + 1] == "0:a:1"
+    assert "-map" not in wav_decode_command(Path("in.m4a"), Path("out.wav"))
+
+
+def test_is_hallucinated_filler():
+    assert is_hallucinated_filler("Thank you.")
+    assert is_hallucinated_filler("Thank you. Thank you.")
+    assert is_hallucinated_filler("Thanks for watching!")
+    assert not is_hallucinated_filler("Thank you. Right. Okay.")
+    assert not is_hallucinated_filler("No, I agree.")
+    assert not is_hallucinated_filler("")
+
+
+def test_turns_from_clips_omits_hallucinated_filler():
+    segments = [(0.0, 5.0, "B")]
+
+    def transcribe_clip(start, end):
+        return [
+            {"word": "Thank", "start": 0.0, "end": 0.2},
+            {"word": "you.", "start": 0.2, "end": 0.4},
+            {"word": "Thank", "start": 1.0, "end": 1.2},
+            {"word": "you.", "start": 1.2, "end": 1.4},
+        ]
+
+    assert turns_from_clips(segments, transcribe_clip) == []
+
+
+def test_prefix_stream_speakers_namespaces_labels():
+    turns = [{"speaker": "SPEAKER_00", "start": 0.0, "end": 1.0, "text": "x"}]
+    assert prefix_stream_speakers(turns, 1)[0]["speaker"] == "s1:SPEAKER_00"
+
+
+def test_drop_cross_stream_echoes_removes_mic_bleed():
+    # Stream 0 is a call mix: loud remote speaker + a faint copy of the local mic.
+    # Stream 1 is the dedicated local mic. The faint copy overlaps the mic speaker in
+    # time, so it gets dropped; the two real speakers survive.
+    turns = [
+        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "remote talking"},
+        {"speaker": "s0:SPEAKER_01", "start": 61.0, "end": 64.0, "text": "thank you"},
+        {"speaker": "s0:SPEAKER_01", "start": 90.0, "end": 92.0, "text": "okay"},
+        {"speaker": "s1:SPEAKER_00", "start": 60.5, "end": 75.0, "text": "local answering"},
+        {"speaker": "s1:SPEAKER_00", "start": 89.0, "end": 95.0, "text": "local again"},
+    ]
+    kept, dropped = drop_cross_stream_echoes(turns)
+    assert dropped == {"s0:SPEAKER_01"}
+    kept_speakers = {turn["speaker"] for turn in kept}
+    assert kept_speakers == {"s0:SPEAKER_00", "s1:SPEAKER_00"}
+
+
+def test_drop_cross_stream_echoes_keeps_distinct_speakers():
+    turns = [
+        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "remote"},
+        {"speaker": "s1:SPEAKER_00", "start": 70.0, "end": 120.0, "text": "local"},
+    ]
+    kept, dropped = drop_cross_stream_echoes(turns)
+    assert dropped == set()
+    assert len(kept) == 2
+
+
+def test_drop_cross_stream_echoes_ignores_same_stream_overlap():
+    turns = [
+        {"speaker": "s0:SPEAKER_00", "start": 0.0, "end": 60.0, "text": "one"},
+        {"speaker": "s0:SPEAKER_01", "start": 10.0, "end": 20.0, "text": "interjecting"},
+    ]
+    kept, dropped = drop_cross_stream_echoes(turns)
+    assert dropped == set()
+    assert len(kept) == 2
+
+
+def test_normalize_clip_boosts_quiet_audio():
+    import numpy as np
+
+    from xscribe import normalize_clip
+
+    quiet = np.full(1600, 0.001, dtype=np.float32)
+    boosted = normalize_clip(quiet)
+    assert boosted.max() > quiet.max()
+    loud = np.full(1600, 0.5, dtype=np.float32)
+    assert normalize_clip(loud) is loud
+    assert len(normalize_clip(np.array([], dtype=np.float32))) == 0
 
 
 if __name__ == "__main__":
