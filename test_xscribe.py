@@ -12,6 +12,7 @@ from xscribe import (
     is_repetitive,
     label_speakers,
     merge_adjacent_turns,
+    merge_oversplit_speakers,
     merge_speaker_segments,
     nearest_speaker,
     parse_stream_indexes,
@@ -103,6 +104,77 @@ def test_group_into_turns_splits_same_speaker_at_long_pause():
     assert turns[0]["end"] == 0.8
     assert turns[1]["text"] == "later"
     assert turns[1]["start"] == 50.0
+
+
+def test_group_into_turns_splits_on_segment_jump_despite_compressed_word_times():
+    # Whisper packs sparse backchannels into tight word timestamps even when the real
+    # pauses are huge; the diarization segment jump reveals the truth and forces a split.
+    segments = [(0.0, 1.0, "A"), (55.0, 61.0, "A")]
+    words = [
+        {"word": "Okay.", "start": 0.2, "end": 0.5},
+        {"word": "Yeah.", "start": 0.7, "end": 1.0},   # segment 0
+        {"word": "Yep.", "start": 1.2, "end": 55.3},   # whisper-drifted word overlapping segment 1
+    ]
+    turns = group_into_turns(words, segments)
+    assert len(turns) == 2
+    assert turns[0]["text"] == "Okay. Yeah."
+    assert turns[1]["text"] == "Yep."
+
+
+def test_group_into_turns_no_split_across_contiguous_segments():
+    segments = [(0.0, 1.0, "A"), (1.2, 3.0, "A")]
+    words = [
+        {"word": "hi", "start": 0.2, "end": 0.5},
+        {"word": "there", "start": 1.3, "end": 1.6},
+    ]
+    turns = group_into_turns(words, segments)
+    assert len(turns) == 1
+    assert turns[0]["text"] == "hi there"
+
+
+def test_merge_oversplit_speakers_joins_fragment_cluster():
+    # One voice split into "main" + "fragments": repeated mid-sentence handoffs with
+    # near-zero gaps, never overlapping. Must merge into the bigger cluster.
+    segments = [
+        (0.0, 9.0, "MAIN"),
+        (9.1, 11.0, "FRAG"),
+        (11.2, 25.0, "MAIN"),
+        (25.1, 26.0, "FRAG"),
+        (26.2, 43.0, "MAIN"),
+        (43.1, 44.0, "FRAG"),
+        (44.2, 60.0, "MAIN"),
+    ]
+    merged = merge_oversplit_speakers(segments)
+    assert {speaker for _s, _e, speaker in merged} == {"MAIN"}
+
+
+def test_merge_oversplit_speakers_keeps_real_dialogue():
+    # Two people alternating with natural pauses: transitions exist but few are tight.
+    segments = [
+        (0.0, 9.0, "A"),
+        (10.0, 15.0, "B"),
+        (16.2, 25.0, "A"),
+        (26.0, 30.0, "B"),
+        (31.5, 43.0, "A"),
+        (44.0, 50.0, "B"),
+    ]
+    merged = merge_oversplit_speakers(segments)
+    assert {speaker for _s, _e, speaker in merged} == {"A", "B"}
+
+
+def test_merge_oversplit_speakers_keeps_overlapping_speakers():
+    # Tight handoffs but plenty of crosstalk: a voice can't overlap itself, so these
+    # are two real people and must not merge.
+    segments = [
+        (0.0, 10.0, "A"),
+        (9.0, 12.0, "B"),   # overlaps A
+        (12.1, 20.0, "A"),
+        (19.0, 22.0, "B"),  # overlaps A
+        (22.1, 30.0, "A"),
+        (29.0, 32.0, "B"),  # overlaps A
+    ]
+    merged = merge_oversplit_speakers(segments)
+    assert {speaker for _s, _e, speaker in merged} == {"A", "B"}
 
 
 def test_label_speakers_orders_by_first_appearance():

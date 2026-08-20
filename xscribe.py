@@ -39,6 +39,10 @@ MISSING_ASR_MIN_SECONDS = 2.0
 MISSING_ASR_COVERAGE_RATIO = 0.25
 TURN_MERGE_GAP_SECONDS = 1.0
 TURN_SPLIT_GAP_SECONDS = 1.5
+OVERSPLIT_TIGHT_GAP_SECONDS = 0.4
+OVERSPLIT_MIN_EVENTS = 3
+OVERSPLIT_MIN_RATIO = 0.4
+OVERSPLIT_MAX_OVERLAP_RATIO = 0.15
 NO_SPEECH_THRESHOLD = 0.4
 CLIP_TARGET_RMS = 0.03
 CLIP_MAX_GAIN = 8.0
@@ -342,6 +346,86 @@ def speaker_for_gap(start, end, segments):
     return previous
 
 
+def speaker_ranges_overlap_seconds(ranges_a, ranges_b):
+    total = 0.0
+    for start_a, end_a in ranges_a:
+        for start_b, end_b in ranges_b:
+            overlap = min(end_a, end_b) - max(start_a, start_b)
+            if overlap > 0:
+                total += overlap
+    return total
+
+
+def merge_oversplit_speakers(
+    segments,
+    tight_gap=OVERSPLIT_TIGHT_GAP_SECONDS,
+    min_events=OVERSPLIT_MIN_EVENTS,
+    min_ratio=OVERSPLIT_MIN_RATIO,
+    max_overlap_ratio=OVERSPLIT_MAX_OVERLAP_RATIO,
+):
+    """Collapse diarization clusters that are one voice split in two.
+
+    On a stream that carries one side of a call, pyannote sometimes splits a single
+    voice into two clusters (full sentences vs. backchannels), producing phantom extra
+    speakers whose turns stitch mid-sentence. Signature of one split voice: the two
+    clusters repeatedly hand off with near-zero gap (a person can't hand off to
+    themselves with a pause of exactly nothing over and over unless it's one voice cut
+    apart), and they almost never actually overlap (a voice can't overlap itself).
+    Real distinct speakers pause between exchanges and do sometimes talk over each
+    other. Only used on multi-stream files, where one-voice-per-stream is the norm."""
+    if not segments:
+        return segments
+    ordered = sorted(segments, key=lambda segment: segment[0])
+    transitions = Counter()
+    tight = Counter()
+    for (a_start, a_end, a_spk), (b_start, b_end, b_spk) in zip(ordered, ordered[1:]):
+        if a_spk == b_spk:
+            continue
+        pair = frozenset((a_spk, b_spk))
+        transitions[pair] += 1
+        if abs(b_start - a_end) <= tight_gap:
+            tight[pair] += 1
+    ranges = {}
+    totals = {}
+    for start, end, speaker in ordered:
+        ranges.setdefault(speaker, []).append((start, end))
+    ranges = {speaker: merge_time_ranges(r) for speaker, r in ranges.items()}
+    totals = {
+        speaker: sum(end - start for start, end in r) for speaker, r in ranges.items()
+    }
+
+    parent = {speaker: speaker for speaker in ranges}
+
+    def find(speaker):
+        while parent[speaker] != speaker:
+            parent[speaker] = parent[parent[speaker]]
+            speaker = parent[speaker]
+        return speaker
+
+    for pair, tight_count in tight.items():
+        if tight_count < min_events or tight_count / transitions[pair] < min_ratio:
+            continue
+        speaker_a, speaker_b = tuple(pair)
+        smaller = min(totals[speaker_a], totals[speaker_b])
+        overlap = speaker_ranges_overlap_seconds(ranges[speaker_a], ranges[speaker_b])
+        if smaller <= 0 or overlap / smaller > max_overlap_ratio:
+            continue
+        root_a, root_b = find(speaker_a), find(speaker_b)
+        if root_a != root_b:
+            keeper, absorbed = sorted((root_a, root_b), key=lambda s: totals[s], reverse=True)
+            parent[absorbed] = keeper
+
+    merged = [(start, end, find(speaker)) for start, end, speaker in ordered]
+    renamed = {speaker for speaker in ranges if find(speaker) != speaker}
+    if renamed:
+        print(
+            f"[xscribe] merged over-split speaker cluster(s): "
+            + ", ".join(f"{speaker}->{find(speaker)}" for speaker in sorted(renamed)),
+            flush=True,
+        )
+    return merged
+
+
 def nearest_speaker(start, end, segments):
     """Speaker of the segment closest in time. Words that fall in a diarization hole belong to
     whoever spoke closest to them, not automatically to the next speaker — the old next-speaker
@@ -505,7 +589,7 @@ def log_diarization(segments):
     )
 
 
-def run_transcribe_and_diarize(audio_path, args, pipeline, fill_gaps=True):
+def run_transcribe_and_diarize(audio_path, args, pipeline, fill_gaps=True, merge_oversplit=False):
     if args.parallel:
         print(
             "[xscribe] --parallel ignored: full-file ASR runs after diarization",
@@ -514,6 +598,8 @@ def run_transcribe_and_diarize(audio_path, args, pipeline, fill_gaps=True):
     speaker_segments, diarize_seconds = timed_diarize(
         audio_path, pipeline, args.min_speakers, args.max_speakers
     )
+    if merge_oversplit:
+        speaker_segments = merge_oversplit_speakers(speaker_segments)
     log_diarization(speaker_segments)
     transcribe_started = time.perf_counter()
     audio = load_wav_f32(audio_path)
@@ -588,41 +674,69 @@ def diarize(audio_path, pipeline, min_speakers=None, max_speakers=None):
     return segments
 
 
-def assign_speaker(word, speaker_segments):
-    """Assign by max time overlap; holes go to the speaker who talks next."""
+def assign_word_segment(word, speaker_segments):
+    """Index of the max-overlap diarization segment; for words in a hole, the nearest one."""
     if not speaker_segments:
         return None
     word_start = word["start"]
     word_end = word["end"]
-    best_speaker = None
+    best_index = None
     best_overlap = 0.0
-    for start, end, speaker in speaker_segments:
+    for index, (start, end, _speaker) in enumerate(speaker_segments):
         overlap = min(end, word_end) - max(start, word_start)
         if overlap > best_overlap:
             best_overlap = overlap
-            best_speaker = speaker
-    if best_speaker is not None:
-        return best_speaker
-    return nearest_speaker(word_start, word_end, speaker_segments)
+            best_index = index
+    if best_index is not None:
+        return best_index
+    best_distance = None
+    for index, (start, end, _speaker) in enumerate(speaker_segments):
+        if end <= word_start:
+            distance = word_start - end
+        elif start >= word_end:
+            distance = start - word_end
+        else:
+            distance = 0.0
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_index = index
+    return best_index
+
+
+def assign_speaker(word, speaker_segments):
+    """Assign by max time overlap; holes go to the nearest speaker in time."""
+    index = assign_word_segment(word, speaker_segments)
+    return None if index is None else speaker_segments[index][2]
 
 
 def group_into_turns(words, speaker_segments, split_gap=TURN_SPLIT_GAP_SECONDS):
     """Attach a speaker to every word, then collapse consecutive same-speaker words into turns.
-    A pause longer than `split_gap` starts a new turn even for the same speaker — otherwise a
-    stream with a single speaker collapses into one turn spanning the whole file, and turns
-    from other streams can't interleave with it."""
+    A new turn starts on a speaker change, a pause longer than `split_gap`, or a jump between
+    diarization segments separated by more than `split_gap`. The segment check matters because
+    Whisper packs sparse backchannels into one segment with compressed word timestamps — the
+    word gaps look tiny while pyannote's segment times show the real minutes-long pauses.
+    Without it (and without the pause check) a stream with a single speaker collapses into one
+    turn spanning the whole file, and turns from other streams can't interleave with it."""
     turns = []
+    previous_index = None
     for word in words:
-        speaker = assign_speaker(word, speaker_segments)
-        if (
-            turns
+        index = assign_word_segment(word, speaker_segments)
+        speaker = None if index is None else speaker_segments[index][2]
+        continues = (
+            bool(turns)
             and turns[-1]["speaker"] == speaker
             and word["start"] - turns[-1]["end"] <= split_gap
-        ):
+        )
+        if continues and index is not None and previous_index is not None and index != previous_index:
+            segment_gap = speaker_segments[index][0] - speaker_segments[previous_index][1]
+            if segment_gap > split_gap:
+                continues = False
+        if continues:
             turns[-1]["end"] = word["end"]
             turns[-1]["text"] += " " + word["word"]
         else:
             turns.append({"speaker": speaker, "start": word["start"], "end": word["end"], "text": word["word"]})
+        previous_index = index
     return turns
 
 
@@ -704,7 +818,11 @@ def _process_decoded(audio_path, wav_paths, label, args, pipeline):
         if len(wav_paths) > 1:
             print(f"[xscribe] stream {stream_index + 1}/{len(wav_paths)}...", flush=True)
         stream_turns, _, stream_transcribe, stream_diarize = run_transcribe_and_diarize(
-            wav_path, args, pipeline, fill_gaps=len(wav_paths) == 1
+            wav_path,
+            args,
+            pipeline,
+            fill_gaps=len(wav_paths) == 1,
+            merge_oversplit=len(wav_paths) > 1,
         )
         transcribe_seconds += stream_transcribe
         diarize_seconds += stream_diarize
