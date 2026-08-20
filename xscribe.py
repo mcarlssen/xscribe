@@ -38,6 +38,7 @@ SILENCE_RMS = 0.005
 MISSING_ASR_MIN_SECONDS = 2.0
 MISSING_ASR_COVERAGE_RATIO = 0.25
 TURN_MERGE_GAP_SECONDS = 1.0
+TURN_SPLIT_GAP_SECONDS = 1.5
 NO_SPEECH_THRESHOLD = 0.4
 CLIP_TARGET_RMS = 0.03
 CLIP_MAX_GAIN = 8.0
@@ -605,12 +606,19 @@ def assign_speaker(word, speaker_segments):
     return nearest_speaker(word_start, word_end, speaker_segments)
 
 
-def group_into_turns(words, speaker_segments):
-    """Attach a speaker to every word, then collapse consecutive same-speaker words into turns."""
+def group_into_turns(words, speaker_segments, split_gap=TURN_SPLIT_GAP_SECONDS):
+    """Attach a speaker to every word, then collapse consecutive same-speaker words into turns.
+    A pause longer than `split_gap` starts a new turn even for the same speaker — otherwise a
+    stream with a single speaker collapses into one turn spanning the whole file, and turns
+    from other streams can't interleave with it."""
     turns = []
     for word in words:
         speaker = assign_speaker(word, speaker_segments)
-        if turns and turns[-1]["speaker"] == speaker:
+        if (
+            turns
+            and turns[-1]["speaker"] == speaker
+            and word["start"] - turns[-1]["end"] <= split_gap
+        ):
             turns[-1]["end"] = word["end"]
             turns[-1]["text"] += " " + word["word"]
         else:

@@ -88,6 +88,23 @@ def test_group_into_turns_collapses_same_speaker():
     assert turns[1]["speaker"] == "B"
 
 
+def test_group_into_turns_splits_same_speaker_at_long_pause():
+    # One speaker on a whole stream must not become a single turn spanning the file:
+    # turns from other streams need to interleave between their utterances.
+    segments = [(0.0, 100.0, "A")]
+    words = [
+        {"word": "hi", "start": 0.0, "end": 0.3},
+        {"word": "there", "start": 0.5, "end": 0.8},
+        {"word": "later", "start": 50.0, "end": 50.4},
+    ]
+    turns = group_into_turns(words, segments)
+    assert len(turns) == 2
+    assert turns[0]["text"] == "hi there"
+    assert turns[0]["end"] == 0.8
+    assert turns[1]["text"] == "later"
+    assert turns[1]["start"] == 50.0
+
+
 def test_label_speakers_orders_by_first_appearance():
     turns = [{"speaker": "SPEAKER_01", "start": 0, "end": 1, "text": "x"},
              {"speaker": "SPEAKER_00", "start": 1, "end": 2, "text": "y"}]
